@@ -1,0 +1,92 @@
+/**
+ * 协议适配器。
+ *
+ * 仅实现 ChatCompletionsAdapter；除噪/注入/召回/回流等管线只认中间表示
+ * ParsedChatRequest，不感知协议细节。
+ */
+
+import { isTextBlock } from "../utils/content.js";
+
+export interface ChatMessage {
+  role: string;
+  content?: unknown;
+  [k: string]: unknown;
+}
+
+/** 协议无关中间表示。 */
+export interface ParsedChatRequest {
+  messages: ChatMessage[];
+  model: string;
+  stream: boolean;
+  /** 除 model/messages/stream 外的其余字段，转发时原样透传。 */
+  extra: Record<string, unknown>;
+}
+
+export interface ProtocolAdapter {
+  readonly id: "chat-completions";
+  parse(body: Record<string, unknown>): ParsedChatRequest;
+  serialize(req: ParsedChatRequest): Record<string, unknown>;
+}
+
+/** 提取消息文本：string 或 [{type:"text",text:"..."}] 块数组。 */
+export function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (isTextBlock(block)) parts.push(block.text);
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+
+/** 首条 user 消息文本（session_key 推导用，取除噪前原文，稳定）。 */
+export function firstUserText(messages: readonly ChatMessage[]): string {
+  for (const m of messages) {
+    if (m.role === "user") return messageText(m.content);
+  }
+  return "";
+}
+
+/** content 的形态摘要（诊断用，不含正文）：字符串=text，块数组按块类型展开。 */
+export function contentShape(content: unknown): string {
+  if (typeof content === "string") return "string";
+  if (Array.isArray(content)) {
+    const types = content.map((b) => (b && typeof b === "object" ? String((b as { type?: unknown }).type ?? "?") : "?"));
+    return `blocks[${types.join(",")}]`;
+  }
+  if (content === null) return "null";
+  if (content === undefined) return "undefined";
+  return typeof content;
+}
+
+/**
+ * 指令角色归一：OpenAI 新协议用 "developer" 作为 "system" 的别名
+ * （pi 等 reasoning 模型客户端会发 role:"developer"）。归一后全管线按 system 处理。
+ */
+function normalizeInstructionRole(m: ChatMessage): ChatMessage {
+  return m.role === "developer" ? { ...m, role: "system" } : m;
+}
+
+export const chatCompletionsAdapter: ProtocolAdapter = {
+  id: "chat-completions",
+  parse(body) {
+    const { model, messages, stream, ...extra } = body;
+    return {
+      messages: (Array.isArray(messages) ? messages : []).map(normalizeInstructionRole) as ChatMessage[],
+      model: typeof model === "string" ? model : "",
+      stream: stream === true,
+      extra,
+    };
+  },
+  serialize(req) {
+    const out: Record<string, unknown> = {
+      ...req.extra,
+      model: req.model,
+      messages: req.messages,
+    };
+    if (req.stream) out.stream = true;
+    return out;
+  },
+};

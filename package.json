@@ -1,0 +1,38 @@
+{
+  "name": "vlam",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VLAM — 本地 Agent 上下文数据库（Context Database）：vlam:// 虚拟文件系统 + L0/L1/L2 分层上下文 + 意图驱动召回 + 透明 OpenAI 网关 + MCP 工具面",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "node --watch --import tsx --liftoff-only src/server.ts",
+    "start": "node --import tsx --liftoff-only src/server.ts",
+    "build:web": "cd frontend && pnpm install && pnpm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "migrate:models": "node scripts/migrate-models-from-nlam.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "@modelcontextprotocol/sdk": "^1.1.0",
+    "hono": "^4.7.0",
+    "mssql": "^12.7.2",
+    "mysql2": "^3.24.4",
+    "pg": "^8.23.0",
+    "pino": "^9.6.0",
+    "sqlite-vec": "^0.1.7-alpha.2",
+    "undici": "^8.12.4"
+  },
+  "devDependencies": {
+    "@types/mssql": "^12.3.0",
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}

@@ -331,6 +331,17 @@ html,
     min-width: 0;
 }
 
+/*
+ * body 是 flex 容器，main 作为子项默认按内容收缩：摘要短的行（实测「（目录无摘要）」
+ * 那行 main 只有 149px，长摘要的行有 638px）会把整块内容压窄，
+ * 条目内靠 right:0 定位的大小 tag 就跟着贴到名字后面，不再对齐右上角。
+ * 让 main 吃掉 body 的全部宽度，各行宽度才一致。
+ */
+.fsList .semi-list-item-body-main {
+    flex: 1 1 auto;
+    width: 100%;
+}
+
 /* 列表条目悬停高亮：默认只有 List.Item 自身背景，条目块内需要一致 */
 .fsList .semi-list-item:hover {
     background: var(--semi-color-fill-0);

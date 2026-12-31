@@ -2,6 +2,7 @@ import React from 'react';
 import { withRouter, MergeSearch } from '@sfework/common';
 import { Button, Select, Typography, Tag, Form, Tabs, Modal, Empty as SemiEmpty } from '@douyinfe/semi-ui';
 import { ContentPage, SearchBox, DataTable, ModalCloseButton } from '../Common/Component';
+import { loadTab, saveTab } from '../Common/Common';
 import Net from '../Common/Net';
 
 /**
@@ -25,7 +26,9 @@ class Sessions extends React.Component {
             projects: [],
             projectId: '',
             loading: false,
-            tab: 'messages',
+            // 页签位置存在浏览器会话里：切项目会触发 loading→卸载 Tabs，
+            // 路由切走再回来组件也会重建，只靠 state 记不住用户选的那一页。
+            tab: loadTab('sessions', 'messages'),
             // 对话页签
             messages: [],
             msgData: Net.ToPagination([]),
@@ -47,6 +50,11 @@ class Sessions extends React.Component {
         });
     }
     selectProject = (projectId) => this.setState({ projectId }, this.onLoad);
+    /** 切页签同时落盘，保证刷新/换项目/离开再回来都停在用户选的那一页。 */
+    switchTab = (key) => {
+        this.setState({ tab: key });
+        saveTab('sessions', key);
+    };
     /** 一次拉两份：对话消息 + 会话聚合。两者同源不同粒度，同属本页。 */
     onLoad = () => {
         if (!this.state.projectId) return;
@@ -118,7 +126,7 @@ class Sessions extends React.Component {
                 justifyContent: loading ? 'center' : 'flex-start',
             }}>
             {!projectId ? <SemiEmpty title="尚无项目" description="先给网关发一轮对话，或在项目页手工登记" /> : <>
-                <Tabs className='memTabs' type='line' activeKey={tab} onChange={(k) => this.setState({ tab: k })}
+                <Tabs className='memTabs' type='line' activeKey={tab} onChange={this.switchTab}
                     tabBarExtraContent={
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                             <Select value={projectId} optionList={projectOptions} style={{ width: 240 }}
@@ -134,7 +142,7 @@ class Sessions extends React.Component {
                             onView={this.onOpenMessage}
                         />
                     </Tabs.TabPane>
-                    <Tabs.TabPane tab='按会话' itemKey='sessions'>
+                    <Tabs.TabPane tab='会话' itemKey='sessions'>
                         <SessionTable
                             data={this.state.sessionData}
                             search={this.state.sessionSearch}

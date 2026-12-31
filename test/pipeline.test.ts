@@ -9,10 +9,13 @@ import { SemanticQueue } from "../src/db/semantic-queue.js";
 import { FsService } from "../src/fs/service.js";
 import { ModelRepo } from "../src/models/repo.js";
 import { SettingsService } from "../src/settings/service.js";
+import { getSettingDef } from "../src/settings/registry.js";
 import { Retriever } from "../src/retrieve/retriever.js";
 import { RecallLedger } from "../src/retrieve/ledger.js";
 import { RecallPipeline } from "../src/memory/recall.js";
 import { ProfileRefiner } from "../src/memory/profile-refiner.js";
+import { InjectionRepo } from "../src/gateway/injections.js";
+import { looksLikeMetaRequest } from "../src/utils/client-noise.js";
 import type { LlmFn, MemoryDiff } from "../src/memory/extractor.js";
 import { ProjectRepo } from "../src/projects/repo.js";
 import { SemanticWorker } from "../src/extract/semantic-worker.js";
@@ -29,7 +32,7 @@ import type { Hit } from "../src/retrieve/retriever.js";
 import type { FsNode } from "../src/fs/repo.js";
 
 /** 搭一套内存栈（无 LLM、无向量，纯关键词链路）。 */
-function makeStack() {
+function makeStack(opts: { persistInjections?: boolean } = {}) {
   const h = openMemoryDb();
   runMigrations(h.raw);
   if (h.fts5Available) ensureFtsTable(h.raw);
@@ -46,21 +49,42 @@ function makeStack() {
   const retriever = new Retriever(repo, indexer, settings);
   const ledger = new RecallLedger(h.raw);
   const semantic = new SemanticWorker({ repo, indexer, queue, settings, summarize: null });
+  const injections = opts.persistInjections ? new InjectionRepo(h.raw) : undefined;
 
   const { project } = projects.ensure("E:/test/demo");
   fs.mkdir(`vlam://projects/${project.id}/memories/`);
 
-  const recaller = new RecallPipeline({
+  /** 每次新建一个 pipeline 实例（模拟进程重启：内存缓存清空、DB 记录仍在）。 */
+  const makeRecaller = () =>
+    new RecallPipeline({
+      settings,
+      projects,
+      fs,
+      retriever,
+      ledger,
+      injections,
+      planner: null,
+      arbiter: null,
+    });
+  const recaller = makeRecaller();
+
+  return {
+    h,
+    db: h.raw,
     settings,
-    projects,
+    repo,
+    indexer,
+    queue,
     fs,
+    projects,
     retriever,
     ledger,
-    planner: null,
-    arbiter: null,
-  });
-
-  return { h, db: h.raw, settings, repo, indexer, queue, fs, projects, retriever, ledger, semantic, project, recaller };
+    injections,
+    semantic,
+    project,
+    recaller,
+    makeRecaller,
+  };
 }
 
 describe("装配器", () => {
@@ -487,10 +511,12 @@ describe("端到端：写入 → 语义 → 检索 → 装配 → 召回", () =>
 
     const seen: string[] = [];
     for (let turn = 0; turn < 3; turn++) {
+      // 每轮换措辞：同一句话会被当作「同一轮」复用整块结果（见 recall_turn_reuse），
+      // 本例要测的是跨轮冷却，必须让每次成为独立的一轮。
       const o = await s.recaller.recall({
         projectId: s.project.id,
         sessionKey: "cool",
-        message: "回复风格偏好",
+        message: ["回复风格偏好", "回复风格是什么样的", "关于回复风格的要求"][turn]!,
       });
       for (const item of o.items) {
         expect(seen, `第 ${turn + 1} 轮重复注入了 ${item.uri}`).not.toContain(item.uri);
@@ -530,6 +556,181 @@ describe("端到端：写入 → 语义 → 检索 → 装配 → 召回", () =>
     const uris = o.items.map((i) => i.uri);
     expect(uris.some((u) => u.includes(s.project.id))).toBe(true);
     expect(uris.some((u) => u.includes(other.id))).toBe(false);
+  });
+
+  it("注入记录落库后，跨进程（新建 pipeline 实例）仍能复用同一块", async () => {
+    const s = makeStack({ persistInjections: true });
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/port.md`, "网关监听端口 8790，配置项 listenPort。");
+    await s.semantic.runBatch();
+    const q = "网关监听哪个端口";
+
+    const first = await s.recaller.recall({ projectId: s.project.id, sessionKey: "persist", message: q });
+    expect(first.count).toBeGreaterThan(0);
+
+    // 模拟进程重启：新的 pipeline 实例（内存缓存为空），但注入表还在
+    const restarted = s.makeRecaller();
+    const again = await restarted.recall({ projectId: s.project.id, sessionKey: "persist", message: q });
+    expect(again.reused).toBe(true);
+    expect(again.block).toBe(first.block);
+  });
+
+  it("注入记录随记忆变更失效（stamp 不一致即重新召回）", async () => {
+    const s = makeStack({ persistInjections: true });
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/a.md`, "端口 8790 是网关默认监听端口。");
+    await s.semantic.runBatch();
+    const q = "端口配置";
+    await s.recaller.recall({ projectId: s.project.id, sessionKey: "stale", message: q });
+
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/b.md`, "端口占用用 netstat -ano 查 PID。");
+    await s.semantic.runBatch();
+
+    const restarted = s.makeRecaller();
+    const after = await restarted.recall({ projectId: s.project.id, sessionKey: "stale", message: q });
+    expect(after.reused).toBeUndefined();
+  });
+
+  it("整轮复用：同一条用户消息的重复请求复用注入块，不重复推进冷却", async () => {
+    const s = makeStack();
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/port.md`, "网关监听端口 8790，配置项 listenPort。");
+    await s.semantic.runBatch();
+
+    const q = "网关监听哪个端口";
+    const first = await s.recaller.recall({ projectId: s.project.id, sessionKey: "loop", message: q });
+    expect(first.count).toBeGreaterThan(0);
+    expect(first.reused).toBeUndefined();
+
+    const turnAfterFirst = s.ledger.currentTurn(s.project.id, "loop");
+    const second = await s.recaller.recall({ projectId: s.project.id, sessionKey: "loop", message: q });
+    expect(second.reused).toBe(true);
+    // 注入块逐字节一致（消除工具循环内的注入抖动）
+    expect(second.block).toBe(first.block);
+    // 复用不推进轮次时钟：轮次 = 用户消息数，而不是 HTTP 请求数
+    expect(s.ledger.currentTurn(s.project.id, "loop")).toBe(turnAfterFirst);
+  });
+
+  it("整轮复用：写入新记忆后版本位变化，缓存失效并重新召回", async () => {
+    const s = makeStack();
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/a.md`, "端口 8790 是网关默认监听端口。");
+    await s.semantic.runBatch();
+    const q = "端口配置";
+    const first = await s.recaller.recall({ projectId: s.project.id, sessionKey: "v", message: q });
+
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/b.md`, "端口占用时用 netstat -ano 查到 PID 再结束进程。");
+    await s.semantic.runBatch();
+    const after = await s.recaller.recall({ projectId: s.project.id, sessionKey: "v", message: q });
+    expect(after.reused).toBeUndefined();
+    expect(after.diag.candidates).toBeGreaterThanOrEqual(first.diag.candidates);
+  });
+
+  it("整轮复用可关闭（回到每请求重跑）", async () => {
+    const s = makeStack();
+    s.settings.set("recall_turn_reuse", "false");
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/a.md`, "端口 8790 是网关默认监听端口。");
+    await s.semantic.runBatch();
+    const q = "端口配置";
+    await s.recaller.recall({ projectId: s.project.id, sessionKey: "off", message: q });
+    const second = await s.recaller.recall({ projectId: s.project.id, sessionKey: "off", message: q });
+    expect(second.reused).toBeUndefined();
+    // 不复用时每次都是独立一轮，冷却会把上一轮的条目挡掉
+    expect(s.ledger.currentTurn(s.project.id, "off")).toBe(2);
+  });
+
+  it("元请求跳过召回（回归：通知与上下文压缩占注入量 58%）", async () => {
+    const s = makeStack();
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/doc.md`, "NSMS 方案文档位于 Docs/工作日志20261224.md。");
+    while (await s.semantic.runBatch()) {}
+
+    const metas = [
+      '<system_notification> Shell command "Detect junctions" has completed </system_notification>',
+      "<tools_changed_notice> The model has been switched from gpt-6 to LAM. </tools_changed_notice>",
+      "Some of the conversation history has been summarized to free up context.",
+      "Please create a detailed summary of the conversation so far.",
+      "The history is being compacted so moving forward, all conversation history will be removed",
+    ];
+    for (const msg of metas) {
+      const o = await s.recaller.recall({ projectId: s.project.id, sessionKey: "meta", message: msg });
+      expect(o.route, `「${msg.slice(0, 40)}」应判为元请求`).toBe("meta_request");
+      expect(o.count).toBe(0);
+      expect(o.block).toBe("");
+    }
+
+    // 开关关闭后走正常检索（证明闸门确实起作用）
+    s.settings.set("recall_meta_request_skip", "false");
+    const on = await s.recaller.recall({
+      projectId: s.project.id,
+      sessionKey: "meta2",
+      message: "Some of the conversation history has been summarized. 工作日志文档在哪里",
+    });
+    expect(on.route).not.toBe("meta_request");
+  });
+
+  it("元请求规则：移植的客户端噪音特征命中，真实提问不误伤", () => {
+    const hits = [
+      "Some of the conversation history has been summarized to free up context.",
+      "Please create a detailed summary of the conversation so far.",
+      "You are now acting as a compaction engine for this AI coding assistant",
+      "Generate a short 2-3 word name that describes this task",
+      "Suggest 3-5 relevant follow-up questions or prompts that the user might naturally",
+      "<system_notification> Shell command \"x\" has completed </system_notification>",
+      "[System: Background process finished]",
+      "A new session was started via /new or /reset",
+      "请生成一份对话摘要",
+    ];
+    for (const t of hits) expect(looksLikeMetaRequest(t), `应判元请求: ${t.slice(0, 40)}`).toBe(true);
+
+    // 真实开发提问：OV 在网关侧判 auxiliary 是对的，这里判「跳过召回」会漏答
+    const misses = [
+      "帮我写个 commit message",
+      "给这个模块生成摘要函数",
+      "总结一下这个项目的架构",
+      "标题栏样式怎么改",
+      "这个命令执行失败了，输出见附件",
+      "Predict 3 个业务的库存模型怎么设计",
+    ];
+    for (const t of misses) expect(looksLikeMetaRequest(t), `不应判元请求: ${t}`).toBe(false);
+  });
+
+  it("真实用户消息不被元请求规则误伤", async () => {
+    const s = makeStack();
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/a.md`, "摘要队列重试策略见 semantic-queue.ts。");
+    await s.semantic.runBatch();
+    for (const msg of ["总结一下这个项目的架构", "帮我写一份变更说明", "通知模块怎么配置", "compaction 阈值是多少"]) {
+      const o = await s.recaller.recall({ projectId: s.project.id, sessionKey: "real", message: msg });
+      expect(o.route, `「${msg}」不应判为元请求`).not.toBe("meta_request");
+    }
+  });
+
+  it("常驻画像目录不进入召回候选（回归：profile/ 子树重复注入）", async () => {
+    const s = makeStack();
+    s.fs.write(`vlam://projects/${s.project.id}/memories/profile/zzz-alpha.md`, "画像分片：alpha 特征描述。");
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/other.md`, "另一个也含 alpha 的实体条目。");
+    while (await s.semantic.runBatch()) {}
+
+    const o = await s.recaller.recall({ projectId: s.project.id, sessionKey: "prof", message: "alpha 特征" });
+    const uris = o.items.map((i) => i.uri);
+    expect(uris.some((u) => u.includes("/profile/"))).toBe(false);
+  });
+
+  it("补量检索不污染候选缓存：某会话冷却耗尽池子后，其他会话仍能取到条目", async () => {
+    const s = makeStack();
+    s.settings.set("recall_turn_reuse", "false");
+    s.settings.set("recall_dedup_turns", "5");
+    for (const [i, t] of ["端口 8790 说明", "端口 8791 说明", "端口 8792 说明"].entries()) {
+      s.fs.write(`vlam://projects/${s.project.id}/memories/entities/p${i}.md`, `${t}，网关 listenPort 配置。`);
+    }
+    while (await s.semantic.runBatch()) {}
+
+    const q = "端口 listenPort";
+    // 同一会话连问足够多次，把全部条目推进冷却
+    let last = { count: 1 } as { count: number };
+    for (let i = 0; i < 6; i++) {
+      last = await s.recaller.recall({ projectId: s.project.id, sessionKey: "drain", message: q });
+    }
+    expect(last.count).toBe(0); // 冷却已抽干，本轮不注入
+
+    // 新会话不受该会话冷却影响：缓存键不含会话，补量结果也不得写入缓存
+    const fresh = await s.recaller.recall({ projectId: s.project.id, sessionKey: "fresh", message: q });
+    expect(fresh.count).toBeGreaterThan(0);
   });
 
   it("召回日志字段完整（可审计）", async () => {
@@ -854,6 +1055,128 @@ describe("装配放宽 + 裁决后收敛（回归：正确答案被配额截断�
       { uri: "vlam://p/huge.md", bucket: "entities" as const, score: 1, sim: 0.5, tier: "abstract" as Tier, text: "x".repeat(9999), tokens: 9999, origin: "self" as const },
     ];
     expect(shrinkToBudget(entries, 10)).toHaveLength(1);
+  });
+
+  it("精排入组条数由 recall_arbiter_input_limit 决定（回归：漏答首要原因）", async () => {
+    // 实测归因：462 条真实记忆 + 35 条探针，旧值 12 截断了 11.1% 的正确答案
+    // （装配第 34、100 名的条目根本没送到重排模型面前）。
+    // 这个上限的名字带 "arbiter"，但它同时门控 cross-encoder 重排——
+    // 本测试锁定这层耦合，避免改名/重构时把它当成只管裁决的参数。
+    const s = makeStack();
+    s.settings.set("recall_turn_reuse", "false");
+    s.settings.set("recall_pointwise_enabled", "false");
+    // 开启裁决开关：装配走 unlimited 配额 + 预算 ×8，让 40 条都能入选
+    s.settings.set("recall_arbiter_enabled", "true");
+    for (let i = 0; i < 40; i++) {
+      s.fs.write(`vlam://projects/${s.project.id}/memories/entities/e${String(i).padStart(2, "0")}.md`, `网关端口第 ${i} 条说明，用于占满候选池。`);
+    }
+    while (await s.semantic.runBatch()) {}
+
+    const seen: number[] = [];
+    const runWithLimit = async (limit: string, sessionKey: string) => {
+      s.settings.set("recall_arbiter_input_limit", limit);
+      const recaller = new RecallPipeline({
+        settings: s.settings,
+        projects: s.projects,
+        fs: s.fs,
+        retriever: s.retriever,
+        ledger: s.ledger,
+        planner: null,
+        arbiter: null,
+        rerank: {
+          cfg: { baseUrl: "http://x", apiKey: "", model: "m", provider: "openai" },
+          // 记录送进来的文档条数；全部给 0 分（不注入），只关心入组规模
+          fn: async (_c, _q, docs) => {
+            seen.push(docs.length);
+            return docs.map((_, i) => ({ index: i, score: 0 }));
+          },
+        },
+      });
+      await recaller.recall({ projectId: s.project.id, sessionKey, message: "网关端口" });
+    };
+
+    await runWithLimit("60", "wide");
+    await runWithLimit("12", "narrow");
+
+    expect(seen).toHaveLength(2);
+    const [wide, narrow] = seen as [number, number];
+    expect(narrow).toBe(12);
+    expect(wide).toBeGreaterThan(narrow);
+    // 装配只产出 40 条时，60 的上限不应虚增
+    expect(wide).toBeLessThanOrEqual(40);
+  });
+
+  it("精排候选上限是可修改的设置项（回归：曾被 locked 挡住调参）", () => {
+    // 它就是漏答的首要闸门，必须能在设置页随时改；
+    // 越界值仍要被拒（上限 200 = CANDIDATE_POOL，再大没有意义）。
+    const s = makeStack();
+    const def = getSettingDef("recall_arbiter_input_limit");
+    expect(def?.locked, "该项不应再是锁定项").toBeFalsy();
+
+    expect(() => s.settings.set("recall_arbiter_input_limit", "30")).not.toThrow();
+    expect(s.settings.getInt("recall_arbiter_input_limit")).toBe(30);
+
+    // 热更新：写入即改缓存，无需重启就能被下一次召回读到
+    s.settings.set("recall_arbiter_input_limit", "120");
+    expect(s.settings.getInt("recall_arbiter_input_limit")).toBe(120);
+
+    expect(() => s.settings.set("recall_arbiter_input_limit", "0")).toThrow();
+    expect(() => s.settings.set("recall_arbiter_input_limit", "201")).toThrow();
+    expect(() => s.settings.set("recall_arbiter_input_limit", "abc")).toThrow();
+    // 被拒的写入不得污染当前值
+    expect(s.settings.getInt("recall_arbiter_input_limit")).toBe(120);
+  });
+
+  it("默认上限 60 且迁移会把旧的 12 抬上来", () => {
+    // 光改注册表默认值不生效：SettingsService.init 用 ON CONFLICT DO NOTHING 播种，
+    // 库里已存在的 12 会一直赢。这条测试同时守住默认值与迁移 0008。
+    const s = makeStack();
+    expect(s.settings.getInt("recall_arbiter_input_limit")).toBe(60);
+
+    s.db.prepare("UPDATE settings SET value='12' WHERE key='recall_arbiter_input_limit'").run();
+    s.db.prepare("DELETE FROM __migrations WHERE name='0008_widen_rerank_candidate_limit'").run();
+    runMigrations(s.db);
+    const after = new SettingsService(s.db, new ModelRepo(s.db));
+    after.init();
+    expect(after.getInt("recall_arbiter_input_limit")).toBe(60);
+
+    // 运维显式调大的值不应被迁移覆盖
+    s.db.prepare("UPDATE settings SET value='100' WHERE key='recall_arbiter_input_limit'").run();
+    s.db.prepare("DELETE FROM __migrations WHERE name='0008_widen_rerank_candidate_limit'").run();
+    runMigrations(s.db);
+    const kept = new SettingsService(s.db, new ModelRepo(s.db));
+    kept.init();
+    expect(kept.getInt("recall_arbiter_input_limit")).toBe(100);
+  });
+
+  it("退档到 uri 的空正文条目用 L0 摘要兜底（回归：丢内容与空子弹）", async () => {
+    // 复现生产场景：预算很紧时装配把条目降到 tier:"uri"，tierText(node,"uri") 返回 ""。
+    // 两个坏结果都要挡住：
+    //   1) 修复前 renderArbited 渲染出「- [experiences] ⏎ uri: ...」空子弹；
+    //   2) 只剔除又会丢掉重排认可的条目（实测少注入 26.9%）。
+    // 现在：有 l0 就用 l0 兜底并记 abstract 档，两者皆无才剔除。
+    const s = makeStack();
+    s.settings.set("recall_turn_reuse", "false");
+    s.settings.set("recall_max_tokens", "80");
+    s.settings.set("recall_inject_top_k", "5");
+    // 走「不放宽装配」的截断路径：放宽后预算 ×8，uri 档根本不会出现
+    s.settings.set("recall_arbiter_enabled", "false");
+    s.settings.set("recall_arbiter_on_drift", "false");
+    for (let i = 0; i < 6; i++) {
+      s.fs.write(
+        `vlam://projects/${s.project.id}/memories/experiences/e${i}.md`,
+        `网关端口 ${i}：` + "网关端口相关的退档行为验证记录".repeat(30),
+      );
+    }
+    s.fs.write(`vlam://projects/${s.project.id}/memories/entities/port.md`, "网关监听端口 8792。");
+    while (await s.semantic.runBatch()) {}
+
+    const o = await s.recaller.recall({ projectId: s.project.id, sessionKey: "s", message: "网关监听端口" });
+    expect(o.items.length, "场景未生效：候选未被装配").toBeGreaterThan(0);
+    // 不再出现 uri 档（要么兜底成 abstract，要么被剔除）
+    expect(o.items.every((i) => i.tier !== "uri"), "不应以 uri 档注入").toBe(true);
+    expect(o.items.every((i) => i.text.trim().length > 0), "不应注入空正文条目").toBe(true);
+    expect(o.block).not.toMatch(/^- \[[^\]]+\][ \t]*$/m);
   });
 });
 

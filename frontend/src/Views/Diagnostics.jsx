@@ -134,6 +134,7 @@ function RecallResult({ outcome }) {
         hybrid: '正常检索',
         carried: '续接复用上轮查询',
         skipped_chat: '闲聊跳过',
+        meta_request: '元请求跳过（通知/上下文压缩）',
         empty_query: '空查询 / 规划判定无需检索',
         arbiter_empty: '裁决判定全部无关',
         no_candidate: '检索无候选或已全部冷却',

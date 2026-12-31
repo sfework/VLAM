@@ -12,6 +12,8 @@ import { rerankEntries, type RerankConfig, type RerankFn } from "../assemble/rer
 import { arbitrate, type ArbiterFn } from "../assemble/arbiter.js";
 import { assemble, bucketOf, estimateTokens, QUOTA_PRESETS, toArbiterInput, type AssembledEntry, type BucketName, type Quotas, type Tier } from "../assemble/assembler.js";
 import { createLogger } from "../infra/logger.js";
+import { looksLikeMetaRequest } from "../utils/client-noise.js";
+import { injectionAnchor, type InjectionRepo } from "../gateway/injections.js";
 
 const log = createLogger("recall");
 
@@ -28,6 +30,18 @@ const CANDIDATE_POOL = 200;
 
 /** 裁决可用的最小预算（低于此值直接跳过裁决）。 */
 const MIN_ARBITER_BUDGET_MS = 500;
+
+/**
+ * 判定是否为元请求（客户端注入的通知/压缩请求，非用户真实意图，应跳过召回）。
+ *
+ * 规则集见 `utils/client-noise.ts`（移植自 OpenViking client-rules.json，
+ * 一律行首锚定以免误伤真实提问）。实测代价：这类消息占注入总量的 **58.4%**，
+ * 其中一条压缩元请求单独触发 467 次召回；重排阈值 0.5 挡不住「总结上下文」
+ * 这种泛词（实测注入 NSMS 方案文档摘要当噪音）。
+ */
+export function isMetaRequest(query: string): boolean {
+  return looksLikeMetaRequest(query);
+}
 
 /**
  * 单轮召回总预算的兜底。
@@ -47,8 +61,19 @@ function remainingBudget(startedAt: number, totalMs: number): number {
 export interface RecallOutcome {
   /** 最终注入块（空串 = 不注入）。 */
   block: string;
+  /**
+   * 本轮结果是否复用自同一条用户消息的上一次召回（工具循环命中）。
+   *
+   * 命中时不重跑检索/重排、不推进冷却账本——注入块内容与上一次完全一致。
+   */
+  reused?: boolean;
   /** 注入条数。 */
   count: number;
+  /**
+   * 本轮注入的估算 token 数（`estimateTokens` 口径，与预算同源）。
+   * 用于观测注入体积与 `recall_max_tokens` 的占用率。
+   */
+  tokens?: number;
   /** 实际使用的查询词（规划后），供日志审计。 */
   queries: string[];
   /** 结果产生方式。 */
@@ -74,6 +99,7 @@ export type RecallRoute =
   | "hybrid" // 正常检索
   | "carried" // 续接指令复用上轮查询
   | "skipped_chat" // 闲聊跳过
+  | "meta_request" // 客户端元请求（通知/上下文压缩），非用户意图
   | "empty_query" // 空查询
   | "arbiter_empty" // 裁决判定全部无关
   | "no_candidate" // 检索无候选
@@ -124,9 +150,6 @@ export function isChitchat(query: string): boolean {
   return CHITCHAT_PATTERNS.some((re) => re.test(q));
 }
 
-/** 注入块拆解（供会话提交前置剥离）。 */
-export const RECALL_BLOCK_PATTERN = /<recalled>[\s\S]*?<\/recalled>/g;
-
 export interface RecallDeps {
   settings: SettingsService;
   projects: ProjectRepo;
@@ -141,6 +164,12 @@ export interface RecallDeps {
   scorer?: ScoreFn | null;
   /** Cross-encoder 重排配置与函数（优先于 pointwise）。 */
   rerank?: { cfg: RerankConfig | null; fn: RerankFn | null };
+  /**
+   * 注入决策记录仓储（可选）。
+   *
+   * 不传时整轮复用只走内存缓存（测试栈常如此）；传了才能跨进程重启复用。
+   */
+  injections?: InjectionRepo;
   /** 可注入的时钟（测试用）。 */
   now?: () => number;
 }
@@ -179,6 +208,19 @@ export class RecallPipeline {
   private readonly lastQuery = new Map<string, string>();
   /** 检索候选缓存：key = 项目 + 版本位 + 查询词。只缓存检索结果，冷却与裁决每轮重算。 */
   private readonly candidates = new Map<string, Hit[]>();
+  /**
+   * 整轮注入结果缓存：key = 项目 + 会话 + 版本位 + 用户消息。
+   *
+   * 为什么必须缓存**整条结果**而不只是候选：重排分数会随上游抖动，
+   * 实测同一句「我已重启vscode」在 12 秒内两次判定相反（0.524 注入 / 0.455 跳过），
+   * 模型在同一个任务里拿到自相矛盾的上下文。复用后同一条消息的注入块**逐字节相同**，
+   * 附带两个收益：
+   *  - 省掉 41x（实测均值）重复的检索与重排模型调用；
+   *  - 冷却账本的轮次真正等于用户消息数，而不是 HTTP 请求数。
+   *
+   * 版本位在 key 里：任务中途写入新记忆会让缓存失效，下一请求重新召回（正确性优先）。
+   */
+  private readonly turnResults = new Map<string, RecallOutcome>();
   /** 项目术语词表缓存（混合路由判据）。 */
   private readonly termCache = new TermIndexCache();
 
@@ -186,7 +228,102 @@ export class RecallPipeline {
     this.deps = deps;
   }
 
+  /**
+   * 召回入口：先查整轮缓存，未命中才跑完整链路。
+   *
+   * 对齐 OpenViking 网关的「按 anchor 记一次注入决策、后续请求字节级重放」
+   * （openviking_gateway/kernel.py:566；文档口径 "Recall runs once per turn"，
+   * docs/en/agents/antigravity.md:76）。一次用户消息在 Agent 工具循环里会触发
+   * 几十次 HTTP 请求而查询词不变，不复用的三个实测代价：
+   *  - 一条消息平均 41 次、最多 483 次重跑检索与重排模型调用；
+   *  - 同一任务内注入抖动：同一句话 12 秒内一次注入（0.524）一次跳过（0.455）；
+   *  - 冷却账本轮次按 HTTP 请求递增，recall_dedup_turns=5 实际只冷却 0.12 条消息。
+   *
+   * 缓存键含版本位：任务中途写入新记忆即失效，下一请求重新召回（正确性优先）。
+   */
   async recall(input: RecallInput): Promise<RecallOutcome> {
+    const { settings, fs } = this.deps;
+    const rawMessage = input.message.trim();
+    const reuseOn = settings.getBool("recall_turn_reuse");
+    const stamp = reuseOn && rawMessage ? fs.nodes.versionStamp(input.projectId) : "";
+    const anchor = stamp ? injectionAnchor(rawMessage) : "";
+    const turnKey = stamp
+      ? `${input.projectId}\u0000${input.sessionKey}\u0000${stamp}\u0000${anchor}`
+      : "";
+
+    if (turnKey) {
+      const hit = this.turnResults.get(turnKey) ?? this.loadStored(input, anchor, stamp);
+      if (hit) {
+        this.turnResults.set(turnKey, hit);
+        log.info(
+          {
+            projectId: input.projectId,
+            sessionKey: input.sessionKey.slice(0, 12),
+            count: hit.count,
+            tokens: hit.tokens,
+            route: hit.route,
+            reused: true,
+            userMessage: rawMessage.slice(0, 200),
+          },
+          "记忆召回复用",
+        );
+        return { ...hit, reused: true };
+      }
+    }
+
+    const out = await this.recallOnce(input, stamp);
+    // 确定性廉价路径（开关关闭/空查询/闲聊/元请求）不进缓存：它们不花模型调用，
+    // 且配置可能在任务中途被改，缓存反而会拖慢生效。
+    const cacheable = !["disabled", "empty_query", "skipped_chat", "meta_request"].includes(out.route);
+    if (turnKey && cacheable) {
+      this.turnResults.set(turnKey, out);
+      if (this.turnResults.size > 256) {
+        const oldest = this.turnResults.keys().next();
+        if (!oldest.done) this.turnResults.delete(oldest.value);
+      }
+      this.storeOutcome(input, anchor, stamp, out);
+    }
+    return out;
+  }
+
+  /**
+   * 读持久化注入记录（内存缓存未命中时兜底，使复用跨进程重启成立）。
+   *
+   * 反序列化失败一律当未命中：注入块坏了不如重新召回，不能让脏行卡住整轮。
+   */
+  private loadStored(input: RecallInput, anchor: string, stamp: string): RecallOutcome | undefined {
+    const repo = this.deps.injections;
+    if (!repo || !anchor) return undefined;
+    try {
+      const row = repo.get(input.projectId, input.sessionKey, anchor, stamp);
+      if (!row) return undefined;
+      const parsed = JSON.parse(row.payload) as RecallOutcome;
+      if (typeof parsed.block !== "string" || !Array.isArray(parsed.items)) return undefined;
+      return parsed;
+    } catch (err) {
+      log.warn({ err: String(err) }, "注入记录反序列化失败，按未命中处理");
+      return undefined;
+    }
+  }
+
+  /** 写持久化注入记录（失败不影响本轮返回——注入是增强项，不是关键路径）。 */
+  private storeOutcome(input: RecallInput, anchor: string, stamp: string, out: RecallOutcome): void {
+    const repo = this.deps.injections;
+    if (!repo || !anchor) return;
+    try {
+      // 不落 items[].text 之外的冗余：block 已含渲染结果，items 供诊断页展示
+      repo.set(input.projectId, input.sessionKey, anchor, stamp, JSON.stringify(out));
+    } catch (err) {
+      log.warn({ err: String(err) }, "注入记录落库失败（不影响本轮注入）");
+    }
+  }
+
+  /**
+   * 完整链路一次：闲聊/元请求闸门 → 规划 → 扇出 → 冷却 → 装配 → 精排 → 记账。
+   *
+   * @param stamp 版本位（入口已算好则复用，避免重复查库；空串表示未启用整轮复用）
+   */
+  private async recallOnce(input: RecallInput, stamp: string): Promise<RecallOutcome> {
     const t0 = Date.now();
     const { settings, fs, retriever, ledger } = this.deps;
     const timing = { plan: 0, retrieve: 0, assemble: 0, arbitrate: 0, total: 0 };
@@ -208,10 +345,15 @@ export class RecallPipeline {
     let message = input.message.trim();
     let route: RecallRoute = "hybrid";
 
-    // ── 1 闲聊/空 ──
+    // ── 1 闲聊/空/元请求 ──
     if (!message) return empty("empty_query", "空查询");
     if (settings.getBool("retrieval_random_chat_skip") && isChitchat(message)) {
       return empty("skipped_chat", "闲聊/无检索价值");
+    }
+    // 元请求（后台命令完成通知、模型切换通知、上下文压缩）不是用户意图，
+    // 没有检索锚点。它们由客户端拼进 user 消息，实测占注入总量 58.4%。
+    if (settings.getBool("recall_meta_request_skip") && isMetaRequest(message)) {
+      return empty("meta_request", "客户端元请求（通知/上下文压缩），非用户意图");
     }
 
     // ── 2 续接指令复用 ──
@@ -224,9 +366,9 @@ export class RecallPipeline {
       }
     }
 
-    // ── 缓存 ──
-    const stamp = fs.nodes.versionStamp(input.projectId);
-    const cacheKey = `${input.projectId}\u0000${stamp}\u0000${message.slice(0, 200)}`;
+    // ── 缓存（版本位复用入口算好的值，避免重复查库）──
+    const versionStamp = stamp || fs.nodes.versionStamp(input.projectId);
+    const cacheKey = `${input.projectId}\u0000${versionStamp}\u0000${message.slice(0, 200)}`;
 
     // ── 3 查询规划（混合路由：含项目术语时跳过） ──
     //
@@ -270,6 +412,7 @@ export class RecallPipeline {
     const rawSearchPromise = retriever.search(rawQuery, {
           targetUris: contentTargetUris(input.projectId),
           excludeUris: residentUris(input.projectId),
+          excludeRoots: residentRoots(input.projectId),
       limit: CANDIDATE_POOL,
       levels: level,
     });
@@ -327,11 +470,13 @@ export class RecallPipeline {
     const decay = settings.getInt("recall_dedup_turns");
 
     let candidates = this.candidates.get(cacheKey);
+    const candidatesFromCache = candidates !== undefined;
     if (!candidates) {
       if (extraQueries.length) {
         const extra = await retriever.searchMany(extraQueries, {
           targetUris: targetUrisFor(input.projectId, plan),
                   excludeUris: residentUris(input.projectId),
+          excludeRoots: residentRoots(input.projectId),
           limit: CANDIDATE_POOL,
           levels: level,
         });
@@ -352,7 +497,29 @@ export class RecallPipeline {
 
     // 冷却每轮重算：账本随轮次推进，缓存候选不能带冷却结果
     const cooled = ledger.cooledUris(input.projectId, input.sessionKey, decay);
-    const alive = candidates.filter((c) => !cooled.has(c.node.uri));
+    let alive = candidates.filter((c) => !cooled.has(c.node.uri));
+
+    /**
+     * 冷却把池抽干时的补量（overfetch）。
+     *
+     * 只在 `alive` 为空时触发——此时本轮无论如何都要判「无候选」，多花一次检索
+     * 换回可用条目是净收益；而候选池 200 是实测标定值（更大反而让 per-entry cap
+     * 变紧、档位退化），所以不做无差别加深。
+     *
+     * 补量结果**不写候选缓存**：缓存键不含会话，而 excludeUris 是按会话的冷却集，
+     * 缓存下来会让其他会话拿不到这些条目。
+     */
+    if (!alive.length && candidates.length) {
+      const want = CANDIDATE_POOL + Math.min(cooled.size, CANDIDATE_POOL);
+      const deeper = await retriever.searchMany(searchQueries, {
+        targetUris: contentTargetUris(input.projectId),
+        excludeUris: residentUris(input.projectId),
+        excludeRoots: residentRoots(input.projectId),
+        limit: want,
+        levels: level,
+      });
+      alive = deeper.filter((c) => !cooled.has(c.node.uri)).slice(0, CANDIDATE_POOL);
+    }
 
     if (!alive.length) {
       const outcome = {
@@ -500,7 +667,7 @@ export class RecallPipeline {
       },
     };
 
-    return this.finish(outcome, input, route, timing, t0, false);
+    return this.finish(outcome, input, route, timing, t0, candidatesFromCache);
   }
 
   /**
@@ -643,6 +810,14 @@ export class RecallPipeline {
     }
     timing.arbitrate = Date.now() - arbiterStart;
 
+    // ── 6.4 无正文条目：先用 L0 摘要兜底，兜不住才剔除 ──
+    // 装配阶段允许逐级退档到 tier:"uri"（assembler.ts 退档规则），而 tierText() 对该档
+    // 返回空串 —— 单条上限 perEntryCap 只有 20~40 tokens 时，摘要塞不进去就整体退档。
+    // 直接剔除会白丢内容：这些条目是**靠 l0 摘要通过重排 0.5 阈值**的（rerank.ts 送评用
+    // 「l0 + text」组合），即模型已判定相关；实测 14 轮 NSMS 真实流量里因此少注入 18 条
+    // （占重排认可总量的 26.9%），而预算平均还剩 1038 tok/轮，兜底完全放得下。
+    entries = rescueEmptyEntries(entries);
+
     // ── 6.5 收敛：按 token 预算截断到最终注入条数 ──
     // 精排已按相关度排好序，这里只做 token 预算收敛（不再按类别配额）。
     const refined =
@@ -657,9 +832,12 @@ export class RecallPipeline {
     timing.total = Date.now() - t0;
 
     const finalBlock = entries.length ? renderArbited(entries) : "";
+    const injectedTokens = entries.reduce((s, e) => s + (e.tokens > 0 ? e.tokens : estimateTokens(e.text || e.uri)), 0);
     const next: RecallOutcome = {
       block: finalBlock,
       count: entries.length,
+      /** 本轮注入的估算 token（可观测性：与 recall_max_tokens 对比即知预算占用）。 */
+      tokens: injectedTokens,
       queries: outcome.queries,
       route: entries.length ? route : "arbiter_empty",
       items: entries.map((e) => ({
@@ -693,7 +871,9 @@ export class RecallPipeline {
         projectId: input.projectId,
         sessionKey: input.sessionKey.slice(0, 12),
         count: next.count,
+        tokens: next.tokens,
         route: next.route,
+        reused: false,
         queries: next.queries,
         candidates: next.diag.candidates,
         cooled: next.diag.cooled,
@@ -731,6 +911,9 @@ export class RecallPipeline {
   resetSession(projectId: string, sessionKey: string): void {
     this.lastQuery.delete(`${projectId}\u0000${sessionKey}`);
     this.deps.ledger.clear(projectId, sessionKey);
+    this.deps.injections?.clear(projectId, sessionKey);
+    const prefix = `${projectId}\u0000${sessionKey}\u0000`;
+    for (const k of this.turnResults.keys()) if (k.startsWith(prefix)) this.turnResults.delete(k);
   }
 
   /** 诊断：去重账本快照。 */
@@ -739,8 +922,8 @@ export class RecallPipeline {
   }
 
   /** 诊断快照。 */
-  snapshot(): { cached: number; carry: number } {
-    return { cached: this.candidates.size, carry: this.lastQuery.size };
+  snapshot(): { cached: number; carry: number; turns: number } {
+    return { cached: this.candidates.size, carry: this.lastQuery.size, turns: this.turnResults.size };
   }
 }
 
@@ -749,16 +932,22 @@ export class RecallPipeline {
  *
  * 与装配阶段的渲染差异：这里的内容已被裁决压成要点，
  * 所以不再带 detail 档位（压完只有一个粒度），但保留 URI 供模型按需读全文。
+ *
+ * 无正文条目由调用方的 `rescueEmptyEntries` 先用 L0 摘要兜底；这里再挡一道，
+ * 避免别处调用时漏出「- [bucket] 」空子弹——既没信息又占名额，还和块首声明矛盾。
  */
 export function renderArbited(entries: readonly AssembledEntry[]): string {
-  if (!entries.length) return "";
+  const kept = entries.filter((e) => e.text?.trim());
+  if (!kept.length) return "";
   const lines = [
     "<recalled>",
-    "以下是本项目已记录的、与当前问题直接相关的上下文。这些内容已经足够回答，请直接据此作答；不要为了确认再调用任何工具去查询或读文件。",
+    "以下是本项目已记录的、与当前问题相关的上下文，请优先据此作答，不必再调用工具重复确认；" +
+      "标注「摘要」的条目正文未展开，需要更细事实时读其 uri。",
   ];
-  for (const e of entries) {
+  for (const e of kept) {
     lines.push(`- [${e.bucket}] ${e.text}`);
-    lines.push(`  uri: ${e.uri}`);
+    // 只标注摘要档：其余条目已是 overview/full，没必要每行多花 token 声明档位
+    lines.push(e.tier === "abstract" ? `  uri: ${e.uri}（摘要）` : `  uri: ${e.uri}`);
   }
   lines.push("</recalled>");
   return lines.join("\n");
@@ -828,6 +1017,17 @@ function residentUris(projectId: string): Set<string> {
 }
 
 /**
+ * 常驻注入的**子树**排除：`memories/profile/` 整个目录。
+ *
+ * 快照的 `<profile>` 段与目录清单已经承载了画像，目录下的分片文件再被召回
+ * 就是第三份重复（实测 VLAM 项目 profile/ 有 7 个节点，曾以 profile 桶注入 12 次）。
+ * `residentUris` 只挡精确的 `profile.md`，挡不住子树，故单列给 `excludeRoots`。
+ */
+function residentRoots(projectId: string): string[] {
+  return [`${memoryDir(projectId).replace(/\/+$/, "")}/profile/`];
+}
+
+/**
  * 收敛到真实预算与配额。
  *
  * 与 assemble 的区别：assemble 是按分数铺开并逐级加深，
@@ -837,6 +1037,39 @@ function residentUris(projectId: string): Set<string> {
  * 为什么不复用 assemble：assemble 会重新按 per-entry cap 降档，
  * 那会把裁决已经压好的要点再拆开，破坏裁决结果。
  */
+/**
+ * 无正文条目先用 L0 摘要兜底，兜不住才剔除。
+ *
+ * 装配阶段单条上限 `perEntryCap = floor(预算/候选数)×2`，候选 130~200 时只有 16~24 tokens，
+ * 一条 200 字的摘要（≈300 tokens）根本塞不进去，于是整条退到 `tier:"uri"`——
+ * 而 `tierText(node,"uri")` 返回空串，条目变成"有名额、没内容"。
+ *
+ * 直接剔除会白丢内容，理由有两条实测支撑：
+ *   1. 这些条目是**靠 l0 摘要通过重排 0.5 阈值**的（`rerank.ts` 送评用「l0 + text」组合文本），
+ *      即模型已判定相关，只是正文没预算展开；
+ *   2. 14 轮 NSMS 真实流量重放：因剔除少注入 18 条（占重排认可总量的 26.9%），
+ *      而注入 token 平均只用 562/1600，兜底（每条 131~196 tok）预算完全放得下。
+ *
+ * l0 是记忆节点自己的 abstract 字段（L0/L1/L2 = abstract/overview/body），不是对话流水：
+ * 实测 477 个 memory 节点里 95.0% 是独立改写摘要（非正文截断），97.9% 保留标识符/路径/数字锚点。
+ *
+ * 档位记为 `abstract` 而非 `full`：一是如实反映深浅，二是让冷却账本按"已提供内容"处理
+ * （`ledger.ts` 用 `detail <> 'uri'` 判定，uri 档不冷却；兜底后确实给了内容，应当冷却）。
+ */
+export function rescueEmptyEntries(entries: readonly AssembledEntry[]): AssembledEntry[] {
+  const out: AssembledEntry[] = [];
+  for (const e of entries) {
+    if (e.text?.trim()) {
+      out.push(e);
+      continue;
+    }
+    const l0 = e.l0?.trim();
+    if (!l0) continue; // 正文与摘要都没有：真的没内容，剔除
+    out.push({ ...e, text: l0, tier: "abstract", tokens: estimateTokens(l0) });
+  }
+  return out;
+}
+
 /**
  * 收敛到真实 token 预算。
  *

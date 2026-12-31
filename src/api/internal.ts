@@ -53,9 +53,12 @@ const err = (code: string, message: string): Err => ({ ok: false, error: { code,
  * 分成 /internal 而不是直连的原因：MCP 层只管协议与限流，
  * 业务逻辑放在这里可以被 REST 管理 API 与测试复用。
  *
- * 所有工具的第一个隐含参数是 `project_path`（MCP 客户端通过请求头或参数带上），
- * 用于把 URI 定位到项目。**跨项目守卫在这里统一做**：任何操作都必须落在
- * 该项目的 `vlam://projects/{projectId}/` 子树内，否则拒绝。
+ * 项目归属由 `project_path` 参数决定（在 tool-defs.ts 的 inputSchema 中显式声明，
+ * MCP 层另支持 `x-project-path` 请求头兜底），解析规则见 resolveContext：
+ * 规范化后与 projects.path 精确匹配，未命中即视为未登记。
+ *
+ * 注意：这里**不做**跨项目 URI 守卫——URI 自带 `vlam://projects/{id}/`，
+ * 单用户本地部署下按 id 直接寻址。多租户场景需另行补 belongsToProject 校验。
  */
 export function createInternalRouter(deps: InternalDeps): Hono {
   const r = new Hono();
@@ -64,8 +67,8 @@ export function createInternalRouter(deps: InternalDeps): Hono {
     const name = c.req.param("name");
     const args = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const ctx = resolveContext(deps, args);
-    if (!ctx.projectId && needsProject(name)) {
-      return c.json(err("project_required", "无法解析 project_path：请传入该项目的绝对路径（项目需先经网关完成过一次对话）"));
+    if (!ctx.projectId && needsProject(name, args)) {
+      return c.json(err("project_required", projectRequiredMessage(deps, args)));
     }
 
     try {
@@ -99,6 +102,13 @@ interface ToolCtx {
   projectPath: string;
 }
 
+/**
+ * 解析 project_path → 项目归属。
+ *
+ * 只认显式参数（MCP 层已把 `x-project-path` 头兜底注入到 args 里）。
+ * 匹配是**规范化后的精确等值**（小写、`/` 分隔、去尾斜杠）：不做前缀或祖先推断，
+ * 避免把子目录调用静默归到父项目——传错就明确报错并列出已登记路径。
+ */
 function resolveContext(deps: InternalDeps, args: Record<string, unknown>): ToolCtx {
   const raw = typeof args["project_path"] === "string" ? (args["project_path"] as string) : "";
   if (!raw) return { projectId: null, projectPath: "" };
@@ -106,20 +116,52 @@ function resolveContext(deps: InternalDeps, args: Record<string, unknown>): Tool
   return { projectId: project?.id ?? null, projectPath: project?.path ?? "" };
 }
 
-/** 需要项目归属的工具（URI 类工具可由 args.uri 自带项目）。 */
-function needsProject(name: string): boolean {
-  return new Set([
-    "search",
-    "find",
-    "grep",
-    "glob",
-    "remember",
-    "add_resource",
-    "add_skill",
-    "session_history",
-    "list_db_connections",
-    "sql_query",
-  ]).has(name);
+/**
+ * 该次调用是否必须解析出项目归属。
+ *
+ * 判定依据是「工具实际用到 projectId 的那条分支」，而不是工具名：
+ *  - search / remember / add_resource / add_skill / session_history：默认作用域
+ *    直接由 projectId 拼 URI，无法绕过 → 恒需要；
+ *  - find：给了 target_uri 就自带作用域；只给 context_type 仍要拼项目目录 → 需要；
+ *  - grep / glob / ls / tree：给了 uri 就自带作用域，否则退到项目根 → 需要；
+ *  - read / download / write / edit / rm / mv：URI 自带 `projects/{id}`，不需要。
+ *
+ * 与 tool-defs.ts 里 project_path 的声明（必填 / 可选）必须一致，test/internal.test.ts 有断言守住。
+ */
+function needsProject(name: string, args: Record<string, unknown>): boolean {
+  switch (name) {
+    case "search":
+    case "remember":
+    case "add_resource":
+    case "add_skill":
+    case "session_history":
+    case "list_db_connections":
+    case "sql_query":
+      return true;
+    case "find":
+      return !optStr(args, "target_uri");
+    case "grep":
+    case "glob":
+    case "ls":
+    case "tree":
+      return !optStr(args, "uri");
+    default:
+      return false;
+  }
+}
+
+/** 报错文案要能自愈：把已登记路径直接列出来，省掉模型再猜一轮。 */
+function projectRequiredMessage(deps: InternalDeps, args: Record<string, unknown>): string {
+  const raw = typeof args["project_path"] === "string" ? (args["project_path"] as string).trim() : "";
+  const all = deps.projects.list();
+  const shown = all.slice(0, 8).map((p) => p.path);
+  const head = raw
+    ? `project_path「${raw}」未登记为项目（按绝对路径精确匹配，大小写与分隔符已规范化）。`
+    : "缺少 project_path。";
+  const list = shown.length
+    ? `已登记：${shown.join("、")}${all.length > shown.length ? " …" : ""}。`
+    : "当前没有任何已登记项目。";
+  return `${head}${list}请传工作区根目录的绝对路径（常驻上下文 <project> 段的值）；未登记的目录先经网关对话一次，或由管理端 POST /api/projects 登记。`;
 }
 
 async function dispatch(name: string, args: Record<string, unknown>, ctx: ToolCtx, deps: InternalDeps): Promise<unknown> {

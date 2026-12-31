@@ -63,6 +63,20 @@ function textContent(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
 
+/** 项目归属请求头（与网关侧 resolveProject 用同一组键名）。 */
+const PROJECT_HEADERS = ["x-project-path", "x-vlam-project"];
+
+/** 从 MCP 请求头取项目路径：SDK 1.32+ 会把原始 HTTP 头放进 extra.requestInfo.headers。 */
+function headerProjectPath(extra: { requestInfo?: { headers?: Record<string, unknown> } }): string {
+  const headers = extra.requestInfo?.headers;
+  if (!headers) return "";
+  for (const key of PROJECT_HEADERS) {
+    const v = headers[key] ?? headers[key.toLowerCase()];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
 /** 构建一个 MCP Server 实例（无状态：每请求一个）。 */
 export function buildMcpServer(call: InternalCaller, limiter: RollingLimiter, version = "0.1.0"): Server {
   const server = new Server({ name: "vlam", version }, { capabilities: { tools: {} } });
@@ -76,12 +90,18 @@ export function buildMcpServer(call: InternalCaller, limiter: RollingLimiter, ve
     })),
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const name = req.params.name;
     const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+    // 请求头兜底：显式参数优先（模型传的路径更能代表当前意图）。
+    // 单项目客户端配一次 header 即可，不必指望模型每轮都记得带上 project_path。
+    if (typeof args["project_path"] !== "string" || !String(args["project_path"]).trim()) {
+      const fromHeader = headerProjectPath(extra ?? {});
+      if (fromHeader) args["project_path"] = fromHeader;
+    }
     const start = Date.now();
-    const fail = (msg: string, extra?: Record<string, unknown>) =>
-      log.error({ tool: name, projectPath: args["project_path"] ?? null, args, ms: Date.now() - start, ...extra }, msg);
+    const fail = (msg: string, fields?: Record<string, unknown>) =>
+      log.error({ tool: name, projectPath: args["project_path"] ?? null, args, ms: Date.now() - start, ...fields }, msg);
 
     const def = TOOL_DEFS.find((t) => t.name === name);
     if (!def) {

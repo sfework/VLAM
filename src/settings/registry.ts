@@ -99,19 +99,47 @@ export const SETTING_DEFS: readonly SettingEntryDef[] = [
 
   // ── 每轮召回与装配 ──
   { group: "recall", key: "recall_enabled", title: "每轮召回开关", type: "bool", defaultValue: "true", description: "每轮自动召回注入总开关" },
+  {
+    group: "recall",
+    key: "recall_turn_reuse",
+    title: "整轮注入复用",
+    type: "bool",
+    defaultValue: "true",
+    description:
+      "同一条用户消息的重复请求（Agent 工具循环）复用上一次算好的注入块，不再重跑检索与重排。" +
+      "**必开**：客户端每轮全量重传历史，实测一条用户消息平均触发 41 次、最多 483 次召回，" +
+      "而注入块拼在最后一条 user 消息上——重传会把旧块一起带回，同一块在历史里累积多份，" +
+      "实测 92.5% 的注入 token 是重复。同时它消除「同一句话一次注入一次跳过」的自相矛盾" +
+      "（实测同一句「我已重启vscode」12 秒内两次判定相反：0.524 注入 / 0.455 跳过），" +
+      "并让冷却账本的轮次真正等于用户消息数（否则 recall_dedup_turns=5 实际只冷却 0.12 条消息）。" +
+      "对齐 OpenViking 客户端的 promptHash → recallBlock 复用（examples/agent-hook-plugin/lib/flow/prompt.mjs:63）",
+  },
+  {
+    group: "recall",
+    key: "recall_meta_request_skip",
+    title: "元请求跳过召回",
+    type: "bool",
+    defaultValue: "true",
+    description:
+      "识别客户端注入的**非用户意图**消息并跳过召回：`<system_notification>`（后台命令/子代理完成通知）、" +
+      "`<tools_changed_notice>`（模型切换）、上下文压缩请求（“Some of the conversation history has been summarized”/" +
+      "“Please create a detailed summary”）。这类消息没有检索锚点，实测占注入总量的 **58.4%**" +
+      "（其中一条压缩元请求单独触发 467 次注入）。关闭后它们会走正常检索，" +
+      "而重排阈值 0.5 挡不住“总结上下文”这种泛词——实测会注入项目文档摘要当噪音",
+  },
   { group: "recall", key: "recall_purpose", title: "配额预设", type: "string", defaultValue: "coding", description: "配额预设：coding=侧重资源与技能，chat=侧重近期事件与实体" },
   { group: "recall", key: "recall_max_tokens", title: "注入 token 预算", type: "int", defaultValue: "1600", min: 64, max: 32000, description: "单次召回注入的 token 预算（CJK 按 1.5 token/字估算）。条数由预算自然决定，不是固定 top_k" },
   { group: "recall", key: "recall_detail", title: "档位策略", type: "string", defaultValue: "auto", description: "档位策略：auto=按类别默认档位（events 用 overview，其余用 abstract），abstract/overview/full=全局强制档位" },
   { group: "recall", key: "recall_priority_floor", title: "优先级下限", type: "int", defaultValue: "0", min: 0, max: 100, description: "剔除 `meta.priority` 低于此值的记忆条目（0=关闭）。提取时被要求打 0-100 分：90+ 核心约束、70-89 重要约定、50-69 一般事实、<50「不值一提」。提示词里写了 <50 宁可不输出，但存量脏数据与 MCP 手工写入不受约束，靠本项兜底。**只作用于显式带 priority 的节点**——资源与技能不写该字段，因此不会被误杀。建议 50：实测低于此分的条目既短又泛，注入后只会挤掉有效上下文" },
   { group: "recall", key: "recall_priority_weight", title: "优先级偏置强度", type: "float", defaultValue: "15", min: 0, max: 100, description: "装配阶段按 priority 微调候选顺序的强度（0=关闭），**单位是名次**：即 priority 相差 100 分时最多允许挪动多少个名次。默认 15 → 相差 40 分约挪动 6 个名次，足以让同分带里的核心约束上位，不足以把第 1 名换到最后。为什么不用分数做基数：RRF 融合分前几名挤在 85%~100% 的窄带里，乘在分数上会让 priority 反过来主导排序、等于推翻相关性判定；改成名次为单位后，取值含义与候选池规模（实测 40~200 条）无关。设成 100 等于让 priority 完全接管排序，不要这么用。**只影响装配顺序，不影响精排之后的顺序**：rerank / pointwise 的输出是模型给的相关性结论，再覆盖等于撤销那一步" },
   { group: "recall", key: "recall_dedup_turns", title: "跨轮去重轮数", type: "int", defaultValue: "5", min: 0, max: 100, description: "跨轮去重冷却轮数：已注入过的条目在后续 N 次召回中跳过。0=关闭（会导致同一记忆反复注入）" },
-  { group: "recall", key: "recall_inject_top_k", title: "注入条数上限", type: "int", defaultValue: "3", min: 1, max: 50, description: "最终注入条数上限（裁决关闭时生效）。实测：top-5 精确率 23.3%，top-3 精确率 37.0% 而命中率不变——截断越紧精确率越高。这个值取代了 LLM 裁决，零模型调用" },
+  { group: "recall", key: "recall_inject_top_k", title: "注入条数上限", type: "int", defaultValue: "3", min: 1, max: 50, description: "最终注入条数上限，**仅在精排未生效时**起作用（重排/逐条打分/LLM 裁决都失败或未配置）。实测：top-5 精确率 23.3%，top-3 精确率 37.0% 而命中率不变——截断越紧精确率越高。精排生效时条数由 `recall_rerank_max_keep` 决定（它输出的是模型的相关性结论，再套固定 top_k 等于撤销那一步）" },
   { group: "recall", key: "recall_arbiter_enabled", title: "LLM 裁决开关", type: "bool", defaultValue: "false", description: "LLM 相关性裁决**全局**开关。默认关闭：实测术语型查询用 top-3 截断（精确率 37%）优于裁决（35.4%）且省掉每轮 4-8 秒。若要只在漂移查询上裁决，保持本项 false 并开启 recall_arbiter_on_drift" },
   { group: "recall", key: "recall_rerank_enabled", title: "交叉编码器重排开关", type: "bool", defaultValue: "true", description: "用当前绑定的重排模型对候选逐条打分（query 与文档一起送进模型，而非分别编码）。实测正确答案得 0.768 排第 1、无关项 0.363，是解决语义漂移的主力手段。具体用哪个模型在「模型绑定 → 重排模型」中切换，条目里的「协议」需与供应商匹配（DashScope 服务化路径 / 通用 /rerank），选错会调用 404 并静默退回不重排——可在「召回诊断」页看裁决状态确认是否真的重排成功。未绑定时自动降级为逐条打分" },
   { group: "recall", key: "recall_rerank_min_score", title: "重排分数下限", type: "float", defaultValue: "0.5", min: 0, max: 1, description: "重排相关性分下限（0~1）。实测（qwen3.7-text-rerank）：正确答案 0.64~1.0、同主题干扰 0.32~0.54、无关/闲聊 0.18~0.36，0.5 能完整保留正确项而滤掉干扰与噪音。旧值 0.2 太松，加上旧逻辑\"至少保一条\"兜底，导致无关查询也稳定注入一条噪音" },
   { group: "recall", key: "recall_rerank_max_keep", title: "重排保留条数", type: "int", defaultValue: "5", min: 1, max: 20, description: "重排后最多保留条数（再受 recall_max_tokens 约束）" },
   { group: "recall", key: "recall_rerank_timeout_ms", title: "重排超时", type: "int", defaultValue: "30000", min: 1000, max: 120000, description: "重排调用超时。单次批量请求（所有候选一次送）通常 1~3 秒" },
-  { group: "recall", key: "recall_arbiter_on_drift", title: "仅漂移查询重排", type: "bool", defaultValue: "true", description: "按需重排：仅当提问**不含**项目术语（即语义漂移查询）时启用重排。实测漂移查询里正确答案的向量余弦系统性低于无关项（0.436~0.547 vs 0.571~0.701），常排第 8~36 名，必须靠重排挑出来；术语型查询跳过重排更快更准" },
+  { group: "recall", key: "recall_arbiter_on_drift", title: "漂移查询放宽装配", type: "bool", defaultValue: "true", description: "按需装配：仅当提问**不含**项目术语（语义漂移查询）时，才放宽装配（配额置空、候选统一降到 abstract 档、预算 ×8）以便把深名次的答案送进后续精排。实测漂移查询里正确答案的向量余弦系统性低于无关项（0.436~0.547 vs 0.571~0.701），常排第 8~36 名，必须靠重排挑出来；术语型查询前几名就是答案，按配额收敛更快更省。**注意本项不控制重排本身**——cross-encoder 重排由 `recall_rerank_enabled` 独立决定，对所有路由都生效（实测 0.5 阈值是精确率的主要守卫：注入轮 top 分中位 0.715、跳过轮 0.455）" },
   { group: "recall", key: "recall_pointwise_enabled", title: "逐条打分开关", type: "bool", defaultValue: "true", description: "Pointwise 重排（推荐）：对每条候选**独立**问一次\"能否回答该问题\"并打分，并行执行。实测正确答案稳定得 10 分、无关项 0 分，8 条并发约 3.8 秒。相比 listwise 裁决（一次给多条让模型挑）更准且不随条数变慢" },
   { group: "recall", key: "recall_pointwise_concurrency", title: "逐条打分并发数", type: "int", defaultValue: "8", min: 1, max: 32, description: "Pointwise 打分的并发数。并发高则延迟低但更容易触发上游限流，实测 8 是平衡点" },
   { group: "recall", key: "recall_pointwise_timeout_ms", title: "逐条打分超时", type: "int", defaultValue: "30000", min: 1000, max: 120000, description: "单条打分超时。实测单条约 1~1.5 秒，30 秒足够覆盖限流退避" },
@@ -119,7 +147,43 @@ export const SETTING_DEFS: readonly SettingEntryDef[] = [
   { group: "recall", key: "recall_pointwise_max_keep", title: "逐条打分保留条数", type: "int", defaultValue: "5", min: 1, max: 20, description: "Pointwise 重排后最多保留条数（再受 recall_max_tokens 约束）" },
   { group: "recall", key: "recall_arbiter_timeout_ms", title: "裁决超时", type: "int", defaultValue: "15000", min: 200, max: 120000, description: "召回裁决超时。需留足上游限流退避的余量：实测单次约 800ms，但遇到 429 退避重试会到 3-6 秒，定 4000 会导致裁决频繁超时并退化为全注入（等于放弃过滤）" },
   { group: "recall", key: "recall_arbiter_max_bullets", locked: true, lockedReason: "裁决输出条数直接等于注入条数，改动绕过 token 预算约束", title: "裁决要点上限", type: "int", defaultValue: "6", min: 1, max: 20, description: "裁决输出的要点上限。裁决同时承担摘要压缩，输出条数就是最终注入条数" },
-  { group: "recall", key: "recall_arbiter_input_limit", locked: true, lockedReason: "裁决候选上限经实测标定（30 条约 2400 tokens），过大会超时并退化为全注入", title: "裁决候选上限", type: "int", defaultValue: "30", min: 1, max: 200, description: "送进裁决器的候选条数上限。候选池是 200，但全部送进会让提示词过大而超时（实测超时后退化为全注入，精确率崩溃）。30 条约 2400 tokens，单次裁决稳定在 3-5 秒" },
+  {
+    group: "recall",
+    key: "recall_arbiter_input_limit",
+    /**
+     * 曾设为 locked，现已开放：它就是漏答的首要闸门，调参时必然要动它。
+     * 风险由 min/max（1~200，上限即 CANDIDATE_POOL）与下面的代价说明兜住。
+     */
+    title: "精排候选上限",
+    type: "int",
+    defaultValue: "60",
+    min: 1,
+    max: 200,
+    /**
+     * 数值依据（462 条真实记忆 + 35 条人工标注探针，NSMS 项目）：
+     *
+     * 漏答**不是**检索或重排的错——打开向量通道后，6 道漏答题的期望节点检索名次是
+     * 1/2/6/34/1/3，全量送评时重排分 0.746~0.972 且都排第 1。真正卡住的是这个上限：
+     * 装配产出 198 条，只送前 N 条进精排，排第 34 与第 100 名的正确答案根本没被
+     * 送到模型面前。旧值 12 截断了 45 个期望节点中的 5 个（11.1%）。
+     *
+     * 为什么是 60 而不是 30：实测 30 仍救不回排第 34 名的那条，60 才够。
+     *
+     * 延迟代价可忽略（cross-encoder 是单次批量请求）：送 12 条 117ms、30 条 123ms、
+     * 200 条 367ms（中位），单轮总预算 recall_total_timeout_ms=8000 远未触及。
+     *
+     * **注意本项也是 LLM 裁决（listwise）的候选上限**，而裁决的代价与重排完全不同：
+     * 实测 30 条约 2400 tokens、单次 3-5 秒，200 条会超时并退化为全注入（精确率崩溃）。
+     * 默认 `recall_arbiter_enabled=false` 时走不到裁决，若将来开启裁决需重新评估本值。
+     */
+    description:
+      "送进精排的候选条数上限（装配后按相关度排序，超出部分根本没机会被模型看到）。" +
+      "**cross-encoder 重排（当前生效路径）是单次批量请求，放宽代价可忽略**：实测送 12 条 117ms、60 条约 160ms、200 条 367ms。" +
+      "实测旧值 12 会截断 11.1% 的正确答案（含装配第 34、100 名的），是漏答的首要原因；60 是覆盖到第 34 名的最小档位。" +
+      "**但两条降级路径的代价完全不同，若启用需调回**：" +
+      "① `recall_pointwise_enabled`（无重排端点时生效）是**每条一次调用**，实测单批（并发 8）约 6 秒，60 条 = 8 批 ≈ 48 秒，且该分支不受 `recall_total_timeout_ms` 拦截；" +
+      "② `recall_arbiter_enabled` 的 listwise 裁决，60 条约 4800 tokens 易超时并退化为全注入（精确率崩溃），需回到 30 左右。",
+  },
   { group: "recall", key: "recall_total_timeout_ms", title: "单轮召回总预算", type: "int", defaultValue: "8000", min: 500, max: 120000, description: "单轮召回总预算。超出则用已拿到的候选直接渲染，不再等后续环节" },
   { group: "recall", key: "recall_query_carry", title: "续接复用查询", type: "bool", defaultValue: "true", description: "续接指令（开始实施/继续/已重启等）复用同会话上一次有效查询词" },
   { group: "recall", key: "recall_profile_inject", title: "常驻画像注入", type: "bool", defaultValue: "true", description: "profile.md 与 soul.md 作为常驻上下文注入（不进检索）。这两份是恒定身份与规则，检索命中与否都该在" },

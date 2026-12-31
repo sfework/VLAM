@@ -241,15 +241,31 @@ class FileSystem extends React.Component {
     }
 }
 
-/** 列表条目：名称 + 大小/子项数 + L0 摘要（两者都单行省略，悬停看全文，点开弹窗看完整内容）。 */
+/**
+ * 列表条目：名称 + 大小/子项数 + L0 摘要（两者都单行省略，悬停看全文，点开弹窗看完整内容）。
+ *
+ * 大小/条数 tag 用绝对定位钉在条目右上角，而不是排在名称那一行的末尾：
+ * 之前它跟着 flex 行走，窄面板下超长名称（实测 64 位会话键）会把行撑到条目宽度之外
+ * （strong 实测 516px / 条目 210px），tag 只是靠绘制顺序盖在文字上面，位置并不稳定。
+ * 改成 absolute 后名称行预留右侧空位（META_GUTTER），两者再也不会互相挤压。
+ */
+const META_GUTTER = 68;
+
 function EntryItem({ entry, onClick }) {
     const meta = entry.isDir ? `${entry.count ?? 0} 项` : formatSize(entry.size);
     return <List.Item
         onClick={onClick}
         style={{ cursor: 'pointer', paddingLeft: 16, paddingRight: 16 }}
         main={(
-            <div style={{ minWidth: 0, width: '100%', maxWidth: '100%' }}>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4, minWidth: 0 }}>
+            <div style={{ position: 'relative', minWidth: 0, width: '100%', maxWidth: '100%' }}>
+                <Tag size='small' color={entry.isDir ? 'light-blue' : 'grey'}
+                    style={{ position: 'absolute', top: 0, right: 0 }}>
+                    {meta}
+                </Tag>
+                <div style={{
+                    display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4,
+                    minWidth: 0, paddingRight: META_GUTTER,
+                }}>
                     {entry.isDir ? <IconFolder /> : <IconFile />}
                     {/* 名称必须包一层块级容器：Typography.Text 渲染成 inline 的 <strong>，
                         直接给它 flex:1/minWidth:0 不生效，超长名会按 2250px 撑破面板。 */}
@@ -258,7 +274,6 @@ function EntryItem({ entry, onClick }) {
                             {entry.name}
                         </Typography.Text>
                     </div>
-                    <Tag size='small' color={entry.isDir ? 'light-blue' : 'grey'} style={{ flex: 'none' }}>{meta}</Tag>
                 </div>
                 {/* 摘要同样包一层块级容器：inline 元素上的 overflow/text-overflow 不生效 */}
                 <div style={{ minWidth: 0, overflow: 'hidden' }}>

@@ -148,4 +148,40 @@ function useMenuHelp(menuItems, pathOrOptions, maybeOptions) {
     return menuRef.current;
 }
 
-export { MenuHelp, useMenuHelp };
+/**
+ * 页签位置的浏览器级存储。
+ *
+ * 为什么需要：多个页面在数据刷新时会把整个 Tabs 卸载重建（ContentPage 在 loading
+ * 时只渲染 Spin），非受控的 Tabs 重建后必然回落到第一个页签；路由切走再回来时
+ * 组件状态也会丢。两者叠加就是「一改值就跳回首个页签」。
+ *
+ * 用 sessionStorage 而不是 localStorage：页签位置表达的是"这次浏览想看哪一组"，
+ * 不该跨会话残留；关掉标签页即自然失效，无需清理逻辑。
+ * 按 scope 分键，各页面的页签互不干扰。
+ */
+const TAB_STORE_KEY = 'vlam.tabs';
+
+function tabStore() {
+    try {
+        return JSON.parse(sessionStorage.getItem(TAB_STORE_KEY) ?? '{}') ?? {};
+    } catch {
+        // 存储被禁用（隐私模式）或内容损坏：当作没有记录，不影响渲染
+        return {};
+    }
+}
+
+function loadTab(scope, fallback) {
+    return tabStore()[scope] ?? fallback;
+}
+
+function saveTab(scope, value) {
+    try {
+        const all = tabStore();
+        all[scope] = value;
+        sessionStorage.setItem(TAB_STORE_KEY, JSON.stringify(all));
+    } catch {
+        // 写不进去就只保内存态，不该因此打断交互
+    }
+}
+
+export { MenuHelp, useMenuHelp, loadTab, saveTab };

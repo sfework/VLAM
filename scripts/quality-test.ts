@@ -337,12 +337,20 @@ async function runL3(
       const sessionKey = `${SESSION_PREFIX}-cool`;
       const seen: string[] = [];
       let duplicated = 0;
-      for (let turn = 0; turn < 3; turn++) {
-        const o = await ctx.recaller.recall({ projectId, sessionKey, message: q.q });
-        for (const item of o.items) {
-          if (seen.includes(item.uri)) duplicated++;
-          seen.push(item.uri);
+      // 关掉整轮复用：本检查测的是「跨轮」冷却，而三次同一句话在复用开启时
+      // 会被判为同一轮并复用整块结果（那是正确行为），会让本检查假性报「冷却失效」。
+      const reuseBefore = ctx.settings.getBool("recall_turn_reuse") ? "true" : "false";
+      ctx.settings.set("recall_turn_reuse", "false");
+      try {
+        for (let turn = 0; turn < 3; turn++) {
+          const o = await ctx.recaller.recall({ projectId, sessionKey, message: q.q });
+          for (const item of o.items) {
+            if (seen.includes(item.uri)) duplicated++;
+            seen.push(item.uri);
+          }
         }
+      } finally {
+        ctx.settings.set("recall_turn_reuse", reuseBefore);
       }
       checks.push({
         name: "跨轮冷却：同会话 3 轮内不重复注入同一 URI",

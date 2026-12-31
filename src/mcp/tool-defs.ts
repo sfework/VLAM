@@ -26,6 +26,16 @@ const optStr = (description: string) => ({ type: "string", description });
 const num = (description: string) => ({ type: "number", description });
 const bool = (description: string) => ({ type: "boolean", description });
 
+/**
+ * 项目归属参数。
+ *
+ * 必须在这里声明：服务端 `resolveContext` 只认 `args.project_path`，
+ * 客户端按 inputSchema 填参——schema 不声明它就没人会传，
+ * 于是所有项目作用域的工具必然报「无法解析 project_path」。
+ * 声明与 `needsProject` 的判定必须保持同步（有测试守住）。
+ */
+const projectPath = str("项目绝对路径（工作区根目录，即常驻上下文 <project> 段的值）");
+
 export const TOOL_DEFS: readonly ToolDef[] = [
   // ── 检索 ──
   {
@@ -42,8 +52,9 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         detail: optStr("档位：auto / abstract / overview / full"),
         session_id: optStr("会话 id，用于跨轮去重（可选）"),
         context_type: optStr("限定上下文类型：memory / resource / skill（可选）"),
+        project_path: projectPath,
       },
-      required: ["query"],
+      required: ["query", "project_path"],
     },
   },
   {
@@ -59,6 +70,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         target_uri: optStr("限定检索目录 URI，如 vlam://projects/xxx/memories/"),
         context_type: optStr("限定类型：memory / resource / skill"),
         score_threshold: num("余弦粗筛下限"),
+        project_path: optStr("项目绝对路径；已用 target_uri / context_type 限定作用域时可省略"),
       },
       required: ["query"],
     },
@@ -74,6 +86,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         uri: optStr("限定目录，默认全项目"),
         case_insensitive: bool("是否忽略大小写，默认 true"),
         limit: num("最多返回行数，默认 100"),
+        project_path: optStr("项目绝对路径；已用 uri 限定目录时可省略"),
       },
       required: ["pattern"],
     },
@@ -88,6 +101,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         pattern: str("glob 模式，如 **/*.md"),
         uri: optStr("起始目录，默认项目根"),
         limit: num("最多返回条数，默认 100"),
+        project_path: optStr("项目绝对路径；已用 uri 限定目录时可省略"),
       },
       required: ["pattern"],
     },
@@ -105,6 +119,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         recursive: bool("是否递归"),
         directories_only: bool("是否只列目录"),
         limit: num("最多返回条数"),
+        project_path: optStr("项目绝对路径；未传 uri 时用于定位项目根"),
       },
       required: [],
     },
@@ -119,6 +134,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         uri: optStr("起始目录 URI"),
         level_limit: num("最大深度，默认 3"),
         directories_only: bool("是否只列目录"),
+        project_path: optStr("项目绝对路径；未传 uri 时用于定位项目根"),
       },
       required: [],
     },
@@ -216,8 +232,9 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         content: str("要记住的内容，写成自包含的一句或几句（未来单独看也能懂）"),
         type: optStr("类型：profile / preferences / entities / events / cases / experiences / rules，默认 preferences"),
         priority: num("优先级 0-100，默认 70。90+ 核心约束，70-89 重要约定，50-69 一般事实"),
+        project_path: projectPath,
       },
-      required: ["content"],
+      required: ["content", "project_path"],
     },
   },
   {
@@ -232,8 +249,9 @@ export const TOOL_DEFS: readonly ToolDef[] = [
         content: optStr("资源正文；与 path 二选一"),
         path: optStr("本地文件路径；与 content 二选一"),
         tags: { type: "array", items: { type: "string" }, description: "检索标签" },
+        project_path: projectPath,
       },
-      required: ["name"],
+      required: ["name", "project_path"],
     },
   },
   {
@@ -245,6 +263,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
       properties: {
         name: str("技能名（决定 URI：skills/{name}/）"),
         content: str("SKILL.md 正文（步骤与约束）"),
+        project_path: projectPath,
         files: {
           type: "array",
           description: "附件列表",
@@ -255,7 +274,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
           },
         },
       },
-      required: ["name", "content"],
+      required: ["name", "content", "project_path"],
     },
   },
 
@@ -269,8 +288,9 @@ export const TOOL_DEFS: readonly ToolDef[] = [
       properties: {
         session_id: optStr("会话 id；不给则返回最近会话"),
         limit: num("返回条数，默认 10"),
+        project_path: projectPath,
       },
-      required: [],
+      required: ["project_path"],
     },
   },
 
@@ -282,7 +302,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
     schema: {
       type: "object",
       properties: {
-        project_path: str("项目绝对路径"),
+        project_path: projectPath,
       },
       required: ["project_path"],
     },
@@ -295,7 +315,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
     schema: {
       type: "object",
       properties: {
-        project_path: str("项目绝对路径"),
+        project_path: projectPath,
         conn: str("连接名（先用 list_db_connections 获取）"),
         sql: str("只读 SQL"),
       },

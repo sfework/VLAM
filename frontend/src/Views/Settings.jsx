@@ -2,6 +2,7 @@ import React from 'react';
 import { withRouter } from '@sfework/common';
 import { Button, Table, Tag, Switch, InputNumber, Input, ButtonGroup, Select, Typography, Tabs } from '@douyinfe/semi-ui';
 import { ContentPage, ToastUI } from '../Common/Component';
+import { loadTab, saveTab } from '../Common/Common';
 import Net from '../Common/Net';
 
 /**
@@ -24,9 +25,16 @@ class Settings extends React.Component {
             edits: {},   // key -> 新值（未保存）
             saving: {},  // key -> 保存中
             showLocked: false, // 是否显示内部参数（默认隐藏，避免误改）
+            // 当前分组页签：存浏览器会话，理由同会话页——保存会触发 onLoad→loading，
+            // 整棵 Tabs 被卸载重建，非受控的 Tabs 必然跳回第一个页签。
+            group: loadTab('settings', ''),
         };
     }
     componentDidMount() { this.onLoad(); }
+    switchGroup = (key) => {
+        this.setState({ group: key });
+        saveTab('settings', key);
+    };
     onLoad = () => {
         this.setState({ loading: true });
         Promise.all([
@@ -175,6 +183,13 @@ class Settings extends React.Component {
         const panes = groups.filter((g) => this.state.items.some((i) => i.group === g.id));
         const lockedTotal = this.state.items.filter((i) => i.locked).length;
         /**
+         * 受控页签：存的分组若已不在当前注册表里（改名/删组），回落到第一个，
+         * 否则 Tabs 会因为找不到 itemKey 而一片空白。
+         */
+        const activeGroup = panes.some((g) => g.id === this.state.group)
+            ? this.state.group
+            : (panes[0]?.id ?? '');
+        /**
          * 布局：外层固定高度 + flex 列，滚动只发生在**表体内部**。
          *
          * 之前外层是 `overflow:auto`，内容把容器撑高（scrollHeight 远大于视口），
@@ -200,7 +215,8 @@ class Settings extends React.Component {
                     </Typography.Text>
                 </div>
                 <div style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-                    <Tabs type='line' keepDOM={false} className='settingsTabs'>
+                    <Tabs type='line' keepDOM={false} className='settingsTabs'
+                        activeKey={activeGroup} onChange={this.switchGroup}>
                         {panes.map((g) => <Tabs.TabPane key={g.id} itemKey={g.id} tab={g.title}>
                             <div style={{ height: '100%', minHeight: 0, overflow: 'auto' }}>
                                 <Table size='small' rowKey='key' columns={columns}

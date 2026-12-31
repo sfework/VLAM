@@ -8,6 +8,7 @@ import { denoiseMessages, denoiseMessage, selectRules } from "../denoise/engine.
 import type { SettingsService } from "../settings/service.js";
 import type { FsService } from "../fs/service.js";
 import { SessionRepo, deriveSessionKey } from "./sessions.js";
+import { normalizeAnchor } from "./injections.js";
 import { SnapshotBuilder, injectSnapshot, type SnapshotInput } from "./snapshot.js";
 import { chatCompletionsAdapter, contentShape, firstUserText, messageText, type ChatMessage } from "./protocol.js";
 import { forwardChat, type FetchFn } from "./forwarder.js";
@@ -291,7 +292,9 @@ export function createGatewayRouter(deps: GatewayDeps): Hono {
           userMessage: outcome.queries[0]?.slice(0, 200) ?? "",
           rawUserMessage: lastUserText.slice(0, 200),
           count: outcome.count,
+          tokens: outcome.tokens,
           route: outcome.route,
+          reused: outcome.reused === true,
           queries: outcome.queries,
           diag: outcome.diag,
           timing: outcome.timing,
@@ -567,13 +570,16 @@ function sliceStartAfterAlignedUser(
 /**
  * `req` 尾部与 `tail` 尾部的最长公共后缀长度。
  *
- * 即「请求里最后 k 条 user 与库中最后 k 条完全相同」的最大 k。
+ * 即「请求里最后 k 条 user 与库中最后 k 条（归一后）相同」的最大 k。
  * 对齐位置 = k，其后都是新消息。
+ *
+ * 比对前先归一（见 `anchorKey`）：客户端重传时的空白/换行差异会让严格相等失败，
+ * 一旦第一条就对不上，`aligned` 直接归零 → 整段历史被当新增重录（实测最坏 200+ 条）。
  */
 function commonSuffixLength(req: readonly string[], tail: readonly string[]): number {
   const max = Math.min(req.length, tail.length);
   let k = 0;
-  while (k < max && req[req.length - 1 - k] === tail[tail.length - 1 - k]) k++;
+  while (k < max && normalizeAnchor(req[req.length - 1 - k]!) === normalizeAnchor(tail[tail.length - 1 - k]!)) k++;
   return k;
 }
 

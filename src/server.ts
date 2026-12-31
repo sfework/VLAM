@@ -28,6 +28,7 @@ import { MemoryExtractor } from "./memory/extractor.js";
 import { ProfileRefiner } from "./memory/profile-refiner.js";
 import { SnapshotBuilder } from "./gateway/snapshot.js";
 import { SessionRepo } from "./gateway/sessions.js";
+import { InjectionRepo } from "./gateway/injections.js";
 import { DenoiseRepo } from "./denoise/repo.js";
 import { ModelRepo } from "./models/repo.js";
 import { PromptRepo } from "./prompts/repo.js";
@@ -135,12 +136,14 @@ export function bootstrap(): BootstrapResult {
   // ── 检索与装配 ──
   const retriever = new Retriever(fsRepo, indexer, settings);
   const ledger = new RecallLedger(handle.raw);
+  const injections = new InjectionRepo(handle.raw);
   const recaller = new RecallPipeline({
     settings,
     projects,
     fs,
     retriever,
     ledger,
+    injections,
     planner: plannerFrom(settings),
     arbiter: arbiterFrom(settings),
     scorer: pointwiseScorerFrom(settings),
